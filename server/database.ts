@@ -80,6 +80,11 @@ export interface StoredMove {
 
 interface DatabaseConfig {
   connectionString?: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  user?: string;
+  password?: string;
   ssl?: boolean;
 }
 
@@ -170,13 +175,13 @@ export class GameDatabase {
     port: number;
     sslEnabled: boolean;
     caCertificateConfigured: boolean;
-    source: "CARDROOM_DATABASE_URL" | "CARDROOM_DATABASE_*";
+    source: "connectionString" | "PG*";
   };
 
   constructor(config: DatabaseConfig = {}) {
-    const connectionString = config.connectionString ?? process.env.CARDROOM_DATABASE_URL;
+    const connectionString = config.connectionString;
     const databaseUrl = connectionString ? new URL(connectionString) : undefined;
-    const host = process.env.CARDROOM_DATABASE_HOST;
+    const host = config.host ?? process.env.PGHOST;
     let port = 5432;
     let connectionOptions: { connectionString: string } | {
       host: string;
@@ -189,17 +194,17 @@ export class GameDatabase {
     if (connectionString) {
       connectionOptions = { connectionString };
     } else {
-      const database = process.env.CARDROOM_DATABASE_NAME;
-      const user = process.env.CARDROOM_DATABASE_USER;
-      const password = process.env.CARDROOM_DATABASE_PASSWORD;
+      const database = config.database ?? process.env.PGDATABASE;
+      const user = config.user ?? process.env.PGUSER;
+      const password = config.password ?? process.env.PGPASSWORD;
       if (!host || !database || !user || !password) {
         throw new Error(
-          "Set CARDROOM_DATABASE_URL or CARDROOM_DATABASE_HOST, CARDROOM_DATABASE_NAME, CARDROOM_DATABASE_USER, and CARDROOM_DATABASE_PASSWORD.",
+          "Set PGHOST, PGPORT, PGDATABASE, PGUSER, and PGPASSWORD.",
         );
       }
-      port = Number(process.env.CARDROOM_DATABASE_PORT ?? 5432);
+      port = config.port ?? Number(process.env.PGPORT ?? 5432);
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new Error("CARDROOM_DATABASE_PORT must be a valid TCP port.");
+        throw new Error("PGPORT must be a valid TCP port.");
       }
       connectionOptions = { host, port, database, user, password };
     }
@@ -208,11 +213,13 @@ export class GameDatabase {
     const databaseHost = databaseUrl?.hostname ?? host;
     const isAwsRds = isAwsRdsHost(databaseHost);
     const sslEnabled = config.ssl ?? (
-      process.env.CARDROOM_DATABASE_SSL === "true" || isAwsRds
+      process.env.PGSSLMODE === "require" ||
+      process.env.PGSSLMODE === "verify-full" ||
+      isAwsRds
     );
-    const caCertificatePath = process.env.CARDROOM_DATABASE_CA_CERT;
+    const caCertificatePath = process.env.PGSSLROOTCERT;
     if (caCertificatePath && !sslEnabled) {
-      throw new Error("Enable CARDROOM_DATABASE_SSL when using CARDROOM_DATABASE_CA_CERT.");
+      throw new Error("Enable PGSSLMODE when using PGSSLROOTCERT.");
     }
     const ca = caCertificatePath ? readFileSync(caCertificatePath, "utf8") : undefined;
     this.connectionDiagnostics = {
@@ -220,7 +227,7 @@ export class GameDatabase {
       port,
       sslEnabled,
       caCertificateConfigured: ca !== undefined,
-      source: connectionString ? "CARDROOM_DATABASE_URL" : "CARDROOM_DATABASE_*",
+      source: connectionString ? "connectionString" : "PG*",
     };
 
     this.pool = new Pool({
@@ -236,29 +243,17 @@ export class GameDatabase {
   }
 
   getEnvironmentDiagnostics(): Record<string, string> {
-    const connectionString = process.env.CARDROOM_DATABASE_URL;
-    const connectionUrl = connectionString ? new URL(connectionString) : undefined;
-    const urlSummary = connectionUrl
-      ? JSON.stringify({
-          host: connectionUrl.hostname,
-          port: connectionUrl.port || "5432",
-          database: connectionUrl.pathname.replace(/^\/+/, ""),
-        })
-      : "(not set)";
-    const sslSetting = process.env.CARDROOM_DATABASE_SSL;
-
     return {
       PORT: process.env.PORT ?? "(not set; default 3001)",
-      CARDROOM_DATABASE_URL: urlSummary,
-      CARDROOM_DATABASE_HOST: process.env.CARDROOM_DATABASE_HOST ?? "(not set)",
-      CARDROOM_DATABASE_PORT: process.env.CARDROOM_DATABASE_PORT ?? "(not set; default 5432)",
-      CARDROOM_DATABASE_NAME: process.env.CARDROOM_DATABASE_NAME ?? "(not set)",
-      CARDROOM_DATABASE_USER: process.env.CARDROOM_DATABASE_USER ?? "(not set)",
-      CARDROOM_DATABASE_PASSWORD: process.env.CARDROOM_DATABASE_PASSWORD
+      PGHOST: process.env.PGHOST ?? "(not set)",
+      PGPORT: process.env.PGPORT ?? "(not set; default 5432)",
+      PGDATABASE: process.env.PGDATABASE ?? "(not set)",
+      PGUSER: process.env.PGUSER ?? "(not set)",
+      PGPASSWORD: process.env.PGPASSWORD
         ? "[REDACTED; set]"
         : "(not set)",
-      CARDROOM_DATABASE_SSL: sslSetting ?? `(not set; effective ${this.connectionDiagnostics.sslEnabled})`,
-      CARDROOM_DATABASE_CA_CERT: process.env.CARDROOM_DATABASE_CA_CERT ?? "(not set)",
+      PGSSLMODE: process.env.PGSSLMODE ?? `(not set; effective ${this.connectionDiagnostics.sslEnabled})`,
+      PGSSLROOTCERT: process.env.PGSSLROOTCERT ?? "(not set)",
     };
   }
 
