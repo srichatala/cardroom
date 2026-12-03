@@ -5,19 +5,82 @@ import test from "node:test";
 import { GameDatabase } from "./database.js";
 import type { Table } from "./types.js";
 
-const pgConfig = {
-  host: process.env.PGHOST,
-  port: process.env.PGPORT ? Number(process.env.PGPORT) : undefined,
-  database: process.env.PGDATABASE,
-  user: process.env.PGUSER,
-  password: process.env.PGPASSWORD,
-};
+const connectionString = process.env.CARDROOM_DATABASE_URL;
+const pgConfig = connectionString
+  ? { connectionString }
+  : {
+      host: process.env.PGHOST,
+      port: process.env.PGPORT ? Number(process.env.PGPORT) : undefined,
+      database: process.env.PGDATABASE,
+      user: process.env.PGUSER,
+      password: process.env.PGPASSWORD,
+    };
 const sslEnabled = process.env.PGSSLMODE === "require" ||
   process.env.PGSSLMODE === "verify-full";
 const ssl = sslEnabled ? { rejectUnauthorized: false } : undefined;
 const hasPgConfig = Boolean(
-  pgConfig.host && pgConfig.database && pgConfig.user && pgConfig.password,
+  connectionString ||
+  ("host" in pgConfig && pgConfig.host && pgConfig.database && pgConfig.user && pgConfig.password),
 );
+
+test("prefers CARDROOM_DATABASE_URL and falls back to PG environment variables", async () => {
+  const keys = [
+    "CARDROOM_DATABASE_URL",
+    "PGHOST",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+  ] as const;
+  const previous = new Map(keys.map((key) => [key, process.env[key]]));
+  const restoreEnvironment = () => {
+    for (const key of keys) {
+      const value = previous.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+
+  try {
+    process.env.CARDROOM_DATABASE_URL = "postgresql://url-user:url-pass@url-host:5544/url-database";
+    process.env.PGHOST = "pg-host";
+    process.env.PGPORT = "5433";
+    process.env.PGDATABASE = "pg-database";
+    process.env.PGUSER = "pg-user";
+    process.env.PGPASSWORD = "pg-pass";
+    delete process.env.PGSSLMODE;
+    delete process.env.PGSSLROOTCERT;
+
+    const urlDatabase = new GameDatabase();
+    try {
+      assert.deepEqual(urlDatabase.getConnectionDiagnostics(), {
+        host: "url-host",
+        port: 5544,
+        sslEnabled: false,
+        caCertificateConfigured: false,
+        source: "CARDROOM_DATABASE_URL",
+      });
+      assert.equal(urlDatabase.getEnvironmentDiagnostics().CARDROOM_DATABASE_URL, "[REDACTED; set]");
+      assert.equal(urlDatabase.getEnvironmentDiagnostics().PGPASSWORD, "[REDACTED; set]");
+    } finally {
+      await urlDatabase.close();
+    }
+
+    delete process.env.CARDROOM_DATABASE_URL;
+    const pgDatabase = new GameDatabase();
+    try {
+      assert.equal(pgDatabase.getConnectionDiagnostics().host, "pg-host");
+      assert.equal(pgDatabase.getConnectionDiagnostics().port, 5433);
+      assert.equal(pgDatabase.getConnectionDiagnostics().source, "PG*");
+    } finally {
+      await pgDatabase.close();
+    }
+  } finally {
+    restoreEnvironment();
+  }
+});
 
 async function withDatabaseTest(
   table: Table,
@@ -33,6 +96,7 @@ async function withDatabaseTest(
   } finally {
     try {
       if (initialized) {
+        await cleanupPool.query("DELETE FROM game_chat_messages WHERE table_code = $1", [table.code]);
         await cleanupPool.query("DELETE FROM game_moves WHERE table_code = $1", [table.code]);
         await cleanupPool.query("DELETE FROM game_rounds WHERE table_code = $1", [table.code]);
         await cleanupPool.query("DELETE FROM game_players WHERE table_code = $1", [table.code]);
@@ -46,7 +110,7 @@ async function withDatabaseTest(
 }
 
 test("persists Teen Patti state and move history across database connections", {
-  skip: !hasPgConfig && "Set PGHOST, PGDATABASE, PGUSER, and PGPASSWORD to run PostgreSQL integration tests.",
+  skip: !hasPgConfig && "Set CARDROOM_DATABASE_URL or PGHOST, PGDATABASE, PGUSER, and PGPASSWORD to run PostgreSQL integration tests.",
 }, async () => {
   const table: Table = {
     code: randomUUID(),
@@ -82,7 +146,8 @@ test("persists Teen Patti state and move history across database connections", {
     const reopened = new GameDatabase({ ...pgConfig, ssl: Boolean(ssl) });
     try {
       await reopened.initialize();
-      const [restored] = await reopened.loadActiveTables();
+      const restored = (await reopened.loadActiveTables())
+        .find(({ code }) => code === table.code);
       const [move] = await reopened.getMoves(table.code);
       assert.ok(restored);
       assert.equal(restored.teenPatti?.pot, 10);
@@ -99,7 +164,7 @@ test("persists Teen Patti state and move history across database connections", {
 });
 
 test("persists Rummy stock, discard, joker state, and draw history", {
-  skip: !hasPgConfig && "Set PGHOST, PGDATABASE, PGUSER, and PGPASSWORD to run PostgreSQL integration tests.",
+  skip: !hasPgConfig && "Set CARDROOM_DATABASE_URL or PGHOST, PGDATABASE, PGUSER, and PGPASSWORD to run PostgreSQL integration tests.",
 }, async () => {
   const table: Table = {
     code: randomUUID(),
@@ -140,7 +205,8 @@ test("persists Rummy stock, discard, joker state, and draw history", {
     const reopened = new GameDatabase({ ...pgConfig, ssl: Boolean(ssl) });
     try {
       await reopened.initialize();
-      const [restored] = await reopened.loadActiveTables();
+      const restored = (await reopened.loadActiveTables())
+        .find(({ code }) => code === table.code);
       const [move] = await reopened.getMoves(table.code);
       assert.ok(restored);
       assert.equal(restored.rummyJokerMode, "closed");
@@ -155,8 +221,63 @@ test("persists Rummy stock, discard, joker state, and draw history", {
   });
 });
 
+test("persists table chat history across database connections", {
+  skip: !hasPgConfig && "Set CARDROOM_DATABASE_URL or PGHOST, PGDATABASE, PGUSER, and PGPASSWORD to run PostgreSQL integration tests.",
+}, async () => {
+  const table: Table = {
+    code: randomUUID(),
+    game: "rummy",
+    maxPlayers: 3,
+    status: "playing",
+    players: [{
+      id: randomUUID(),
+      resumeTokenHash: "c".repeat(64),
+      name: "Chat Player",
+      joinedAt: "2026-12-03T12:00:00.000Z",
+      connected: true,
+      hand: [],
+      chips: 1000,
+      seen: false,
+      folded: false,
+    }],
+    rummy: {
+      stock: [],
+      discard: [],
+      phase: "draw",
+      jokerCard: { id: "hearts-2", suit: "hearts", rank: 2 },
+      jokerRank: 2,
+    },
+    winnerIds: [],
+    roundNumber: 1,
+  };
+  const message = {
+    id: randomUUID(),
+    playerId: table.players[0]!.id,
+    playerName: table.players[0]!.name,
+    text: "Big win!",
+    sentAt: "2026-12-03T12:01:00.000Z",
+    stickerId: "celebrate" as const,
+  };
+
+  await withDatabaseTest(table, async (database) => {
+    await database.saveTable(table);
+    await database.saveChatMessage(table.code, table.roundNumber, message);
+
+    const reopened = new GameDatabase({ ...pgConfig, ssl: Boolean(ssl) });
+    try {
+      await reopened.initialize();
+      assert.deepEqual(
+        await reopened.loadChatMessages(table.code, table.roundNumber),
+        [message],
+      );
+    } finally {
+      await reopened.close();
+    }
+  });
+});
+
 test("reopens inactive empty waiting tables", {
-  skip: !hasPgConfig && "Set PGHOST, PGDATABASE, PGUSER, and PGPASSWORD to run PostgreSQL integration tests.",
+  skip: !hasPgConfig && "Set CARDROOM_DATABASE_URL or PGHOST, PGDATABASE, PGUSER, and PGPASSWORD to run PostgreSQL integration tests.",
 }, async () => {
   const table: Table = {
     code: randomUUID(),

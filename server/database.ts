@@ -1,6 +1,14 @@
 import { readFileSync } from "node:fs";
 import { Pool, type PoolClient } from "pg";
-import type { ActionResult, Card, GameAction, Rank, Suit } from "../shared/protocol.js";
+import {
+  MAX_TABLE_CHAT_HISTORY,
+  type ActionResult,
+  type Card,
+  type GameAction,
+  type Rank,
+  type Suit,
+  type TableChatMessage,
+} from "../shared/protocol.js";
 import type { GameMove, Player, Table } from "./types.js";
 
 const suits = new Set<Suit>(["clubs", "diamonds", "hearts", "spades"]);
@@ -68,6 +76,32 @@ const migrations = [{
       ON game_moves (table_code, COALESCE(round_number, 0), move_number);
     CREATE INDEX game_moves_table_order_idx
       ON game_moves(table_code, round_number, move_number);
+  `,
+}, {
+  version: 2,
+  sql: `
+    CREATE TABLE game_chat_messages (
+      id UUID PRIMARY KEY,
+      table_code TEXT NOT NULL,
+      round_number INTEGER NOT NULL,
+      player_id TEXT NOT NULL,
+      player_name TEXT NOT NULL,
+      message TEXT NOT NULL CHECK (char_length(message) BETWEEN 1 AND 300),
+      sent_at TIMESTAMPTZ NOT NULL,
+      FOREIGN KEY (table_code, round_number)
+        REFERENCES game_rounds(table_code, round_number)
+    );
+    CREATE INDEX game_chat_messages_table_round_order_idx
+      ON game_chat_messages(table_code, round_number, sent_at, id);
+  `,
+}, {
+  version: 3,
+  sql: `
+    ALTER TABLE game_chat_messages
+      ADD COLUMN sticker_id TEXT
+      CHECK (sticker_id IS NULL OR sticker_id IN (
+        'celebrate', 'laugh', 'brain', 'close-call', 'cool', 'slow-and-steady'
+      ));
   `,
 }];
 
@@ -175,11 +209,19 @@ export class GameDatabase {
     port: number;
     sslEnabled: boolean;
     caCertificateConfigured: boolean;
-    source: "connectionString" | "PG*";
+    source: "connectionString" | "CARDROOM_DATABASE_URL" | "PG*";
   };
 
   constructor(config: DatabaseConfig = {}) {
-    const connectionString = config.connectionString;
+    const hasExplicitPgConfig = config.host !== undefined ||
+      config.port !== undefined ||
+      config.database !== undefined ||
+      config.user !== undefined ||
+      config.password !== undefined;
+    const environmentConnectionString = hasExplicitPgConfig
+      ? undefined
+      : process.env.CARDROOM_DATABASE_URL;
+    const connectionString = config.connectionString ?? environmentConnectionString;
     const databaseUrl = connectionString ? new URL(connectionString) : undefined;
     const host = config.host ?? process.env.PGHOST;
     let port = 5432;
@@ -199,7 +241,7 @@ export class GameDatabase {
       const password = config.password ?? process.env.PGPASSWORD;
       if (!host || !database || !user || !password) {
         throw new Error(
-          "Set PGHOST, PGPORT, PGDATABASE, PGUSER, and PGPASSWORD.",
+          "Set CARDROOM_DATABASE_URL or PGHOST, PGDATABASE, PGUSER, and PGPASSWORD. PGPORT is optional and defaults to 5432.",
         );
       }
       port = config.port ?? Number(process.env.PGPORT ?? 5432);
@@ -227,7 +269,11 @@ export class GameDatabase {
       port,
       sslEnabled,
       caCertificateConfigured: ca !== undefined,
-      source: connectionString ? "connectionString" : "PG*",
+      source: config.connectionString
+        ? "connectionString"
+        : environmentConnectionString
+          ? "CARDROOM_DATABASE_URL"
+          : "PG*",
     };
 
     this.pool = new Pool({
@@ -245,6 +291,9 @@ export class GameDatabase {
   getEnvironmentDiagnostics(): Record<string, string> {
     return {
       PORT: process.env.PORT ?? "(not set; default 3001)",
+      CARDROOM_DATABASE_URL: process.env.CARDROOM_DATABASE_URL
+        ? "[REDACTED; set]"
+        : "(not set)",
       PGHOST: process.env.PGHOST ?? "(not set)",
       PGPORT: process.env.PGPORT ?? "(not set; default 5432)",
       PGDATABASE: process.env.PGDATABASE ?? "(not set)",
@@ -442,6 +491,67 @@ export class GameDatabase {
       playerId: row.player_id,
       action: parseJson(row.action_json) as GameAction,
       result: parseJson(row.result_json) as ActionResult,
+    }));
+  }
+
+  async saveChatMessage(tableCode: string, roundNumber: number, message: TableChatMessage): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`
+        INSERT INTO game_chat_messages (
+          id, table_code, round_number, player_id, player_name, message, sent_at, sticker_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `, [
+        message.id,
+        tableCode,
+        roundNumber,
+        message.playerId,
+        message.playerName,
+        message.text,
+        message.sentAt,
+        message.stickerId ?? null,
+      ]);
+      await client.query(`
+        DELETE FROM game_chat_messages
+        WHERE table_code = $1 AND round_number = $2
+          AND id NOT IN (
+            SELECT id FROM game_chat_messages
+            WHERE table_code = $1 AND round_number = $2
+            ORDER BY sent_at DESC, id DESC
+            LIMIT $3
+          )
+      `, [tableCode, roundNumber, MAX_TABLE_CHAT_HISTORY]);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async loadChatMessages(tableCode: string, roundNumber: number): Promise<TableChatMessage[]> {
+    const { rows } = await this.pool.query<{
+      id: string;
+      player_id: string;
+      player_name: string;
+      message: string;
+      sent_at: Date;
+      sticker_id: TableChatMessage["stickerId"] | null;
+    }>(`
+      SELECT id, player_id, player_name, message, sent_at, sticker_id
+      FROM game_chat_messages
+      WHERE table_code = $1 AND round_number = $2
+      ORDER BY sent_at, id
+    `, [tableCode, roundNumber]);
+    return rows.map((row) => ({
+      id: row.id,
+      playerId: row.player_id,
+      playerName: row.player_name,
+      text: row.message,
+      sentAt: row.sent_at.toISOString(),
+      ...(row.sticker_id ? { stickerId: row.sticker_id } : {}),
     }));
   }
 

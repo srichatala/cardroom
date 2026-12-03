@@ -26,6 +26,10 @@ export function shuffle<T>(cards: T[]): T[] {
 
 type Meld = { indexes: number[]; pureSequence: boolean };
 
+export function canPlaceBlindBet(hasSeenCards: boolean): boolean {
+  return !hasSeenCards;
+}
+
 function jokerMeldsFor(cards: Card[], jokerRank: Rank): Meld[] {
   const melds: Meld[] = [];
   const add = (indexes: number[], pureSequence: boolean) => melds.push({ indexes: [...indexes], pureSequence });

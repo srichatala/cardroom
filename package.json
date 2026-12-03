@@ -9,7 +9,7 @@
     "dev:client": "vite",
     "build": "tsc --noEmit && vite build",
     "start": "tsx server/index.ts",
-    "test": "tsx --test server/game.test.ts server/lobby.test.ts server/database.test.ts"
+    "test": "tsx --test server/game.test.ts server/lobby.test.ts server/chat.test.ts server/database.test.ts"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^4.3.4",

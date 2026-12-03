@@ -1,5 +1,10 @@
-import { useEffect, useState, type DragEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { io, type Socket } from "socket.io-client";
+import {
+  MAX_TABLE_CHAT_HISTORY,
+  MAX_TABLE_CHAT_MESSAGE_LENGTH,
+  TABLE_CHAT_STICKERS,
+} from "../shared/protocol.js";
 import type {
   ActionResult,
   Card,
@@ -8,6 +13,8 @@ import type {
   GameType,
   LobbyTableSummary,
   ServerToClientEvents,
+  TableChatMessage,
+  TableChatStickerId,
   TableSnapshot,
 } from "../shared/protocol.js";
 
@@ -131,7 +138,12 @@ function App() {
   const [lobbyLoaded, setLobbyLoaded] = useState(false);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [handOrder, setHandOrder] = useState<string[]>([]);
+  const [chatMessages, setChatMessages] = useState<TableChatMessage[]>([]);
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatExpanded, setChatExpanded] = useState(true);
+  const [stickerPickerOpen, setStickerPickerOpen] = useState(false);
   const [notice, setNotice] = useState("");
+  const chatLogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onConnect = () => setConnected(true);
@@ -139,6 +151,7 @@ function App() {
       setConnected(false);
       setLobbyLoaded(false);
       setAvailableTables([]);
+      setChatMessages([]);
     };
     const refreshLobby = () => {
       setLobbyLoaded(false);
@@ -166,6 +179,11 @@ function App() {
     };
     const onUpdate = (snapshot: TableSnapshot) => {
       setTable(snapshot);
+      if (snapshot.status !== "playing") {
+        setChatMessages([]);
+        setChatDraft("");
+        setStickerPickerOpen(false);
+      }
       setSelectedCardId(null);
       setHandOrder((currentOrder) => {
         let savedOrder: string[] = [];
@@ -182,10 +200,18 @@ function App() {
         return mergeHandOrder([...currentOrder, ...savedOrder], snapshot.myHand);
       });
     };
+    const onChatHistory = (messages: TableChatMessage[]) => setChatMessages(messages);
+    const onChatMessage = (message: TableChatMessage) => {
+      setChatMessages((currentMessages) =>
+        [...currentMessages, message].slice(-MAX_TABLE_CHAT_HISTORY),
+      );
+    };
     socket.on("connect", onConnect);
     socket.on("disconnect", onDisconnect);
     socket.on("lobby:update", onLobbyUpdate);
     socket.on("table:update", onUpdate);
+    socket.on("table:chat:history", onChatHistory);
+    socket.on("table:chat:message", onChatMessage);
     socket.on("connect", refreshLobby);
     socket.on("connect", resumeSavedTable);
     if (socket.connected) {
@@ -197,10 +223,17 @@ function App() {
       socket.off("disconnect", onDisconnect);
       socket.off("lobby:update", onLobbyUpdate);
       socket.off("table:update", onUpdate);
+      socket.off("table:chat:history", onChatHistory);
+      socket.off("table:chat:message", onChatMessage);
       socket.off("connect", refreshLobby);
       socket.off("connect", resumeSavedTable);
     };
   }, []);
+
+  useEffect(() => {
+    const chatLog = chatLogRef.current;
+    if (chatLog) chatLog.scrollTop = chatLog.scrollHeight;
+  }, [chatMessages, chatExpanded]);
 
   useEffect(() => {
     if (!table) return;
@@ -262,6 +295,26 @@ function App() {
     socket.emit("table:action", action, showResult);
   }
 
+  function sendChatMessage(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    const text = chatDraft.trim();
+    if (!text || !connected) return;
+    socket.emit("table:chat:send", { type: "text", text }, (result) => {
+      if (!result.ok) return showResult(result);
+      setChatDraft("");
+      setNotice("");
+    });
+  }
+
+  function sendChatSticker(stickerId: TableChatStickerId): void {
+    if (!connected) return;
+    socket.emit("table:chat:send", { type: "sticker", stickerId }, (result) => {
+      if (!result.ok) return showResult(result);
+      setStickerPickerOpen(false);
+      setNotice("");
+    });
+  }
+
   function moveHandCard(draggedId: string, targetId: string): void {
     if (!draggedId || draggedId === targetId) return;
     const nextOrder = orderedHand.map((card) => card.id);
@@ -304,6 +357,9 @@ function App() {
         setTableCode("");
         setSelectedCardId(null);
         setSavedSession(null);
+        setChatMessages([]);
+        setChatDraft("");
+        setStickerPickerOpen(false);
         sessionStorage.removeItem(savedSessionKey);
       }
     });
@@ -496,6 +552,33 @@ function App() {
         </div>
       </header>
 
+      {table.status === "playing" && !chatExpanded && (
+        <form className="chat-minimized-bar" onSubmit={sendChatMessage}>
+          <button
+            className="chat-toggle"
+            type="button"
+            aria-expanded="false"
+            aria-label="Expand chat"
+            title="Expand chat"
+            onClick={() => setChatExpanded(true)}
+          >
+            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1" /></svg>
+          </button>
+          <input
+            aria-label="Chat message"
+            className="text-field"
+            maxLength={MAX_TABLE_CHAT_MESSAGE_LENGTH}
+            placeholder="Message your table"
+            value={chatDraft}
+            onChange={(event) => setChatDraft(event.target.value)}
+            disabled={!connected}
+          />
+          <button className="primary-button" type="submit" disabled={!connected || !chatDraft.trim()}>
+            Send
+          </button>
+        </form>
+      )}
+
       <div className="table-heading">
         <div><span className="eyebrow">{gameNames[table.game]} TABLE</span><h1>Table <span className="code-highlight">{table.code}</span></h1></div>
         <button className="copy-button" type="button" onClick={() => { void copyTableCode(); }}>Copy invite code</button>
@@ -642,16 +725,123 @@ function App() {
                   : <span>Choose “Seen bet” to reveal your cards, or play blind.</span>}
               </div>
               <div className="hand-actions">
-                <span className="action-hint">{activePlayers.length === 2 ? "Two players remain. You can show to settle the hand." : "Place a virtual-chip bet or pack to leave this hand."}</span>
+                <span className="action-hint">
+                  {me?.seen
+                    ? "You have seen your cards; blind betting is no longer available."
+                    : activePlayers.length === 2
+                      ? "Two players remain. You can show to settle the hand."
+                      : "Place a virtual-chip bet or pack to leave this hand."}
+                </span>
                 <div className="button-group">
                   <button className="secondary-button" type="button" disabled={!isMyTurn} onClick={() => act({ type: "teen-pack" })}>Pack</button>
                   {activePlayers.length === 2 && <button className="secondary-button" type="button" disabled={!isMyTurn} onClick={() => act({ type: "teen-show" })}>Show</button>}
-                  <button className="secondary-button" type="button" disabled={!isMyTurn} onClick={() => act({ type: "teen-bet", mode: "blind" })}>Blind · 10</button>
+                  <button className="secondary-button" type="button" disabled={!isMyTurn || Boolean(me?.seen)} onClick={() => act({ type: "teen-bet", mode: "blind" })}>Blind · 10</button>
                   <button className="primary-button" type="button" disabled={!isMyTurn} onClick={() => act({ type: "teen-bet", mode: "seen" })}>Seen · 20</button>
                 </div>
               </div>
             </>
           )}
+        </section>
+      )}
+
+      {table.status === "playing" && chatExpanded && (
+        <section className="table-chat" id="table-chat-window" aria-labelledby="table-chat-heading">
+          <div className="chat-heading">
+            <div><span className="eyebrow">TABLE CHAT</span><h2 id="table-chat-heading">Messages</h2></div>
+            <div className="chat-heading-actions">
+              <span>{chatMessages.length}/{MAX_TABLE_CHAT_HISTORY}</span>
+              <button
+                className="chat-toggle"
+                type="button"
+                aria-expanded="true"
+                aria-controls="table-chat-content"
+                aria-label="Minimize chat"
+                title="Minimize chat"
+                onClick={() => setChatExpanded((expanded) => !expanded)}
+              >
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14" /></svg>
+              </button>
+            </div>
+          </div>
+          <div id="table-chat-content">
+            <div className="chat-log" ref={chatLogRef} role="log" aria-live="polite" aria-relevant="additions text">
+              {chatMessages.length === 0 ? (
+                <p className="chat-empty">No messages yet. Say hello to the table.</p>
+              ) : (
+                <ol className="chat-message-list">
+                  {chatMessages.map((message) => {
+                    const sticker = TABLE_CHAT_STICKERS.find(({ id }) => id === message.stickerId);
+                    return (
+                      <li
+                        className={`chat-message ${message.playerId === table.myPlayerId ? "own-message" : ""}`}
+                        key={message.id}
+                      >
+                        <div className="chat-message-meta">
+                          <b>{message.playerId === table.myPlayerId ? "You" : message.playerName}</b>
+                          <time dateTime={message.sentAt}>
+                            {new Date(message.sentAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
+                          </time>
+                        </div>
+                        {sticker ? (
+                          <div className="chat-sticker-message" role="img" aria-label={`Sticker: ${sticker.label}`}>
+                            <span aria-hidden="true">{sticker.emoji}</span>
+                            <b>{sticker.label}</b>
+                          </div>
+                        ) : <p>{message.text}</p>}
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+            </div>
+            <div
+              id="chat-sticker-picker"
+              className="chat-sticker-picker"
+              role="group"
+              aria-label="Choose a meme sticker"
+              hidden={!stickerPickerOpen}
+            >
+              {TABLE_CHAT_STICKERS.map((sticker) => (
+                <button
+                  className="chat-sticker-option"
+                  type="button"
+                  key={sticker.id}
+                  aria-label={`Send ${sticker.label} sticker`}
+                  onClick={() => sendChatSticker(sticker.id)}
+                  disabled={!connected}
+                >
+                  <span aria-hidden="true">{sticker.emoji}</span>
+                  <small>{sticker.label}</small>
+                </button>
+              ))}
+            </div>
+            <form className="chat-composer" onSubmit={sendChatMessage}>
+              <button
+                className="chat-sticker-toggle"
+                type="button"
+                aria-expanded={stickerPickerOpen}
+                aria-controls="chat-sticker-picker"
+                aria-label="Choose a meme sticker"
+                title="Choose a meme sticker"
+                onClick={() => setStickerPickerOpen((open) => !open)}
+                disabled={!connected}
+              >
+                Memes
+              </button>
+              <input
+                aria-label="Chat message"
+                className="text-field"
+                maxLength={MAX_TABLE_CHAT_MESSAGE_LENGTH}
+                placeholder="Message your table"
+                value={chatDraft}
+                onChange={(event) => setChatDraft(event.target.value)}
+                disabled={!connected}
+              />
+              <button className="primary-button" type="submit" disabled={!connected || !chatDraft.trim()}>
+                Send
+              </button>
+            </form>
+          </div>
         </section>
       )}
 

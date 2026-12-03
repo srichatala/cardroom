@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compareTeenPattiHands, createDeck, isValidRummyHand } from "./game.js";
+import { canPlaceBlindBet, compareTeenPattiHands, createDeck, isValidRummyHand } from "./game.js";
 import type { Card } from "../shared/protocol.js";
 
 function hand(spec: Array<[Card["suit"], Card["rank"]]>): Card[] {
@@ -70,4 +70,9 @@ test("Teen Patti compares hand categories and recognizes A-2-3 as a low sequence
   assert.ok(compareTeenPattiHands(trail, pureSequence) > 0);
   assert.ok(compareTeenPattiHands(pureSequence, aceLow) > 0);
   assert.ok(compareTeenPattiHands(aceLow, highCard) > 0);
+});
+
+test("a player who has seen their cards cannot place a blind bet", () => {
+  assert.equal(canPlaceBlindBet(false), true);
+  assert.equal(canPlaceBlindBet(true), false);
 });

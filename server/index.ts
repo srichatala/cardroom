@@ -10,9 +10,11 @@ import type {
   GameAction,
   GameType,
   ServerToClientEvents,
+  TableChatMessage,
   TableSnapshot,
 } from "../shared/protocol.js";
-import { compareTeenPattiHands, createDeck, isValidRummyHand, shuffle } from "./game.js";
+import { appendChatMessage, normalizeChatContent } from "./chat.js";
+import { canPlaceBlindBet, compareTeenPattiHands, createDeck, isValidRummyHand, shuffle } from "./game.js";
 import { GameDatabase } from "./database.js";
 import { availableLobbyTables } from "./lobby.js";
 import type { GameMove, Player, Table } from "./types.js";
@@ -23,6 +25,7 @@ const MAX_PLAYERS = 6;
 const tables = new Map<string, Table>();
 const tableForSocket = new Map<string, string>();
 const tableLocks = new Map<string, Promise<void>>();
+const tableChatHistory = new Map<string, TableChatMessage[]>();
 const serverDirectory = dirname(fileURLToPath(import.meta.url));
 const database = new GameDatabase();
 
@@ -161,6 +164,16 @@ function publish(io: Server<ClientToServerEvents, ServerToClientEvents>, table: 
   }
 }
 
+function publishChatHistory(
+  io: Server<ClientToServerEvents, ServerToClientEvents>,
+  table: Table,
+): void {
+  const history = tableChatHistory.get(table.code) ?? [];
+  for (const player of table.players) {
+    if (player.socketId) io.to(player.socketId).emit("table:chat:history", history);
+  }
+}
+
 function publishLobby(io: Server<ClientToServerEvents, ServerToClientEvents>): void {
   io.emit("lobby:update", availableLobbyTables(tables.values()));
 }
@@ -276,9 +289,12 @@ function applyAction(table: Table, player: Player, action: GameAction): ActionRe
     return { ok: true };
   }
   if (action.type === "teen-bet") {
+    if (action.mode === "blind" && !canPlaceBlindBet(player.seen)) {
+      return reject("You have seen your cards and can no longer bet blind.");
+    }
     const amount = action.mode === "blind" ? 10 : 20;
     if (player.chips < amount) return reject("Not enough virtual chips to make that bet.");
-    player.seen = action.mode === "seen";
+    if (action.mode === "seen") player.seen = true;
     player.chips -= amount;
     round.pot += amount;
     table.currentTurnPlayerId = nextPlayer(table, player.id)?.id;
@@ -347,8 +363,13 @@ async function removePlayer(
     }
     if (table.players.length === 0) {
       tables.delete(code);
+      tableChatHistory.delete(code);
       publishLobby(io);
       return { ok: true };
+    }
+    if (previous.status === "playing") {
+      tableChatHistory.delete(code);
+      publishChatHistory(io, table);
     }
     publish(io, table);
     publishLobby(io);
@@ -491,7 +512,8 @@ io.on("connection", (socket: GameSocket) => {
       table.players.push(player);
       tableForSocket.set(socket.id, code);
       socket.join(code);
-      if (table.players.length === table.maxPlayers) beginRound(table);
+      const startsRound = table.players.length === table.maxPlayers;
+      if (startsRound) beginRound(table);
       try {
         await database.saveTable(table);
       } catch (error) {
@@ -502,6 +524,10 @@ io.on("connection", (socket: GameSocket) => {
         return callback?.(reject("Could not save your seat. Please try again."));
       }
       callback?.({ ok: true, code, resumeToken });
+      if (startsRound) {
+        tableChatHistory.set(code, []);
+        publishChatHistory(io, table);
+      }
       publish(io, table);
       publishLobby(io);
     });
@@ -543,6 +569,7 @@ io.on("connection", (socket: GameSocket) => {
           return callback?.(reject("Could not restore your saved table. Please try again."));
         }
         callback?.({ ok: true, code: table.code });
+        socket.emit("table:chat:history", tableChatHistory.get(table.code) ?? []);
         publish(io, table);
       });
     }
@@ -568,8 +595,51 @@ io.on("connection", (socket: GameSocket) => {
         console.error(`Could not persist move for table ${table.code}.`, error);
         return callback?.(reject("Could not save that move. It was not applied; please retry."));
       }
-      if (result.ok) publish(io, table);
+      if (result.ok) {
+        if (action.type === "new-round") {
+          tableChatHistory.set(table.code, []);
+          publishChatHistory(io, table);
+        }
+        publish(io, table);
+      }
       callback?.(result);
+    });
+  });
+
+  socket.on("table:chat:send", async (request, callback) => {
+    const code = tableForSocket.get(socket.id);
+    if (!code) return callback?.(reject("Join a table before chatting."));
+    await withTableLock(code, async () => {
+      const table = tables.get(code);
+      const player = table?.players.find((seat) => seat.socketId === socket.id);
+      if (!table || !player) return callback?.(reject("Join a table before chatting."));
+      if (table.status !== "playing") {
+        return callback?.(reject("Table chat is available while a game is in progress."));
+      }
+      const content = normalizeChatContent(request);
+      if (!content) {
+        return callback?.(reject("Enter a message of 1–300 characters."));
+      }
+
+      const message: TableChatMessage = {
+        id: randomUUID(),
+        playerId: player.id,
+        playerName: player.name,
+        sentAt: new Date().toISOString(),
+        ...content,
+      };
+      try {
+        await database.saveChatMessage(code, table.roundNumber, message);
+      } catch (error) {
+        console.error(`Could not persist chat message for table ${code}.`, error);
+        return callback?.(reject("Could not save your message. Please try again."));
+      }
+      const history = appendChatMessage(tableChatHistory.get(code) ?? [], message);
+      tableChatHistory.set(code, history);
+      for (const recipient of table.players) {
+        if (recipient.socketId) io.to(recipient.socketId).emit("table:chat:message", message);
+      }
+      callback?.({ ok: true });
     });
   });
 
@@ -633,7 +703,15 @@ function logErrorDetails(label: string, error: unknown): void {
 
 async function start(): Promise<void> {
   await database.initialize();
-  for (const table of await database.loadActiveTables()) tables.set(table.code, table);
+  for (const table of await database.loadActiveTables()) {
+    tables.set(table.code, table);
+    if (table.status === "playing") {
+      tableChatHistory.set(
+        table.code,
+        await database.loadChatMessages(table.code, table.roundNumber),
+      );
+    }
+  }
   httpServer.listen(port, () => {
     console.log(`Cardroom server listening on http://localhost:${port}`);
   });
